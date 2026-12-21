@@ -51,6 +51,11 @@ public struct TuckedApp: Codable, Equatable, Identifiable, Sendable {
 }
 
 public enum VisibilityPolicy {
+    /// Do not strand items behind a Pocket that can't open native menus.
+    public static func nativeRules(_ apps: [TuckedApp], hasAccessibility: Bool) -> [TuckedApp] {
+        hasAccessibility ? apps : apps.filter { $0.visibility != .hide }
+    }
+
     public static func canHide(_ bundleID: String, host: String) -> Bool {
         if bundleID.hasPrefix("tuck.system.") { return SystemMenuItem(id: bundleID) != nil }
         return !bundleID.isEmpty && bundleID != host && !bundleID.hasPrefix("com.apple.")
@@ -81,7 +86,9 @@ public enum VisibilityPolicy {
     public static func allowedBundles(running: Set<String>, apps: [TuckedApp], host: String, temporarilyVisible: String? = nil) -> [String] {
         let hidden = suppressedBundles(apps: apps, host: host, temporarilyVisible: temporarilyVisible)
         // Keep the control and Apple components reachable, even with a stale saved selection.
-        return running.union([host, "com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.MenuBarAgent"])
+        let visible = apps.filter { $0.visibility == .show || $0.id == temporarilyVisible }
+            .map { $0.ownerBundleID ?? $0.id }
+        return running.union(visible).union([host, "com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.MenuBarAgent"])
             .subtracting(hidden).sorted()
     }
 

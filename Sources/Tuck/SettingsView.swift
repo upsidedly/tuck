@@ -13,7 +13,7 @@ struct SettingsView: View {
                 Button { model.toggle() } label: {
                     Label(model.isRevealed ? "Close Pocket" : "Open Pocket", systemImage: model.isRevealed ? "chevron.down" : "chevron.left")
                 }
-                .disabled(model.hiddenCount == 0 || !model.isSupported || model.isReordering)
+                .disabled(model.hiddenCount == 0 || !model.isSupported || !model.hasAccessibility)
                 .accessibilityIdentifier("toggle-pocket")
                 if model.isApplying || model.isCapturingIcons || model.isReordering { ProgressView().controlSize(.mini) }
                 Spacer()

@@ -30,7 +30,7 @@ extension MenuCatalog {
         }
         func ownerID(_ icon: MenuIcon) -> String { Self.orderID(icon, host: host) }
         func match(_ reference: MenuIcon, in items: [MenuIcon]) -> Int? {
-            items.firstIndex { $0.id == reference.id ||
+            items.firstIndex { $0.id == reference.id } ?? items.firstIndex {
                 (ownerID($0) == ownerID(reference) && !reference.identifier.isEmpty && $0.identifier == reference.identifier) }
         }
         var current = try await snapshot()

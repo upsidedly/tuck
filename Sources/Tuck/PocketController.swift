@@ -53,9 +53,7 @@ final class PocketController {
         let screen = NSScreen.screens.first { screen in rect.map { screen.frame.intersects($0) } ?? false }
             ?? NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
-        let contentWidth: CGFloat
-        if model.isCapturingIcons { contentWidth = 140 }
-        else { contentWidth = model.pocketItems.reduce(12) { $0 + $1.width + 4 } }
+        let contentWidth = model.pocketItems.reduce(12) { $0 + $1.width + 4 }
         let width = min(contentWidth, screen.visibleFrame.width - 24)
         let x = min(max((rect?.midX ?? screen.visibleFrame.maxX - 80) - width / 2, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - width - 8)
         let top = min(screen.visibleFrame.maxY, screen.frame.maxY - max(NSStatusBar.system.thickness, screen.safeAreaInsets.top))
@@ -104,25 +102,19 @@ private struct PocketView: View {
     @State private var hoveredID: String?
 
     var body: some View {
-        Group {
-            if model.isCapturingIcons {
-                ProgressView().controlSize(.small).accessibilityLabel("Loading menu icons")
-            } else {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(model.pocketItems) { item in
-                            Button { model.openMenu(for: item.app, label: item.glyph?.label) } label: { icon(item) }
-                                .buttonStyle(.plain)
-                                .disabled(!model.isRunning(item.app) || model.isApplying)
-                                .help(model.isRunning(item.app) ? model.menuHelp(for: item.app) : "\(model.menuLabel(for: item.app)) is not running")
-                                .accessibilityLabel("Open \(model.menuLabel(for: item.app))’s menu")
-                                .accessibilityIdentifier("pocket.\(item.app.id)")
-                                .onHover { hoveredID = $0 ? item.id : nil }
-                        }
-                    }.padding(6)
-                }.scrollIndicators(.hidden)
-            }
-        }
+        ScrollView(.horizontal) {
+            HStack(spacing: 4) {
+                ForEach(model.pocketItems) { item in
+                    Button { model.openMenu(for: item) } label: { icon(item) }
+                        .buttonStyle(.plain)
+                        .disabled(!model.isRunning(item.app))
+                        .help(model.isRunning(item.app) ? model.menuHelp(for: item.app) : "\(model.menuLabel(for: item.app)) is not running")
+                        .accessibilityLabel("Open \(item.label ?? model.menuLabel(for: item.app))’s menu")
+                        .accessibilityIdentifier("pocket.\(item.app.id)")
+                        .onHover { hoveredID = $0 ? item.id : nil }
+                }
+            }.padding(6)
+        }.scrollIndicators(.hidden)
         .frame(maxWidth: .infinity, minHeight: 42)
         .background {
             if model.pocketStyle == .black { RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.08)) }

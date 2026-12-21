@@ -62,6 +62,7 @@ final class TuckModel {
     @ObservationIgnored private var orderRequested = false
     @ObservationIgnored private var glyphGeneration = 0
     @ObservationIgnored private var glyphRefreshRequested = false
+    @ObservationIgnored private var captureRetryAfter: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var refreshGeneration = 0
     @ObservationIgnored private var actionGeneration = 0
@@ -82,12 +83,19 @@ final class TuckModel {
         return MenuLayout(apps: merged.apps, alwaysShowOrder: merged.row(.show, host: Self.host), host: Self.host)
     }
     func layoutIDs(for rule: IconVisibility) -> [String] { editableLayout.row(rule, host: Self.host) }
-    var needsMenuImages: Bool { pocketApps.contains { app in !glyphRecords.contains { $0.owner == app.id && glyphImages[$0.key] != nil } } }
     var pocketItems: [PocketItem] {
         pocketApps.flatMap { app -> [PocketItem] in
             let records = hasScreenRecording ? glyphRecords.filter { $0.owner == app.id && glyphImages[$0.key] != nil } : []
-            return records.isEmpty ? [PocketItem(app: app, glyph: nil, image: nil)] : records.map {
-                PocketItem(app: app, glyph: $0, image: glyphImages[$0.key])
+            let live = entries(for: app)
+            if live.count > records.count {
+                let keys = MenuItemIdentity.keys(owner: app.id, identifiers: live.map(\.identifier))
+                return zip(keys, live).map { key, icon in
+                    PocketItem(app: app, key: key, label: icon.label, image: hasScreenRecording ? glyphImages[key] : nil)
+                }
+            }
+            if records.isEmpty { return [PocketItem(app: app, key: nil, label: nil, image: nil)] }
+            return records.map {
+                PocketItem(app: app, key: $0.key, label: $0.label, image: glyphImages[$0.key])
             }
         }
     }
@@ -157,14 +165,13 @@ final class TuckModel {
         hotKey.onPress = { [weak self] in self?.toggle() }
         shortcutAvailable = hotKey.register()
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.runningAppsChanged() }
+                MainActor.assumeIsolated { self?.refreshMenuApps(restoreVisibility: name == NSWorkspace.didWakeNotification) }
             })
         }
-        orderRequested = !layout.alwaysShowOrder.isEmpty
-        if managedCount > 0 || orderRequested { applyNativeVisibility() }
-        refreshMenuApps()
+        refreshMenuApps(restoreVisibility: true)
         discoveryTask = Task { [weak self] in
             while !Task.isCancelled {
                 let interval = self?.settingsOpen == true || self?.isRevealed == true ? 2 : 5
@@ -207,18 +214,22 @@ final class TuckModel {
     func openNotificationCenter() { clockBridge.activate() }
 
     func show() {
-        guard !isReordering else { return }
+        refreshMenuApps()
         guard hiddenCount > 0, hasAccessibility else { onRequestSettings?(); return }
+        if isReordering {
+            cancelMenuOrder()
+            orderRequested = true
+        }
         isRevealed = true
         onChange?()
         scheduleAutoHide()
-        if hasScreenRecording && needsMenuImages { refreshMenuGlyphs() }
     }
 
     func hide() {
         timer?.cancel(); timer = nil
         isRevealed = false
         onChange?()
+        applyMenuOrderIfNeeded()
     }
 
     func retry() {
@@ -242,7 +253,8 @@ final class TuckModel {
             onChange?()
             return
         }
-        if VisibilityPolicy.suppressedItems(apps: apps, host: Self.host, temporarilyVisible: temporaryApp).isEmpty {
+        let rules = VisibilityPolicy.nativeRules(apps, hasAccessibility: hasAccessibility)
+        if VisibilityPolicy.suppressedItems(apps: rules, host: Self.host, temporarilyVisible: temporaryApp).isEmpty {
             session.showAll()
             isApplying = false
             onChange?()
@@ -250,8 +262,8 @@ final class TuckModel {
             return
         }
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let allowed = VisibilityPolicy.allowedBundles(running: running, apps: apps, host: Self.host, temporarilyVisible: temporaryApp)
-        let systemItems = VisibilityPolicy.allowedSystemItems(apps: apps, host: Self.host, temporarilyVisible: temporaryApp).map { NSNumber(value: $0) }
+        let allowed = VisibilityPolicy.allowedBundles(running: running, apps: rules, host: Self.host, temporarilyVisible: temporaryApp)
+        let systemItems = VisibilityPolicy.allowedSystemItems(apps: rules, host: Self.host, temporarilyVisible: temporaryApp).map { NSNumber(value: $0) }
         isApplying = true
         onChange?()
         session.showOnlyBundleIdentifiers(allowed, allowedSystemItems: systemItems) { [weak self] error in
@@ -318,13 +330,14 @@ final class TuckModel {
         return Set(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier.map { bundles.contains($0) } == true }.map(\.processIdentifier))
     }
 
-    func openMenu(for app: TuckedApp, iconID: String? = nil, label: String? = nil) {
+    func openMenu(for item: PocketItem) {
+        let app = item.app
         guard apps.contains(where: { $0.id == app.id && $0.visibility == .hide }), hasAccessibility,
-              !isCapturingIcons,
               let pid = owner(for: app)?.processIdentifier else { return }
+        cancelGlyphCapture()
+        cancelDiscoveryRead()
         cancelNativeMenu()
         let revision = actionGeneration
-        let chosenLabel = label ?? menuIcons.first(where: { $0.id == iconID })?.label
         actionError = nil
         temporaryApp = app.id
         applyNativeVisibility()
@@ -342,9 +355,11 @@ final class TuckModel {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 let icons = await self.readMenuIcons(for: app)
                 guard !Task.isCancelled, self.actionGeneration == revision else { return }
-                selected = icons.first(where: { self.matches($0, app: app) && ($0.id == iconID || $0.label == chosenLabel) })
-                    ?? icons.first(where: { self.matches($0, app: app) })
-                if let frame = selected?.frame, frame.width > 0, frame.minX >= 0 { break }
+                let owned = icons.filter { self.matches($0, app: app) }
+                let keys = MenuItemIdentity.keys(owner: app.id, identifiers: owned.map(\.identifier))
+                selected = MenuItemIdentity.selection(keys: keys, labels: owned.map(\.label),
+                    key: item.key, label: item.label).map { owned[$0] }
+                if let frame = selected?.frame, Self.isOnMenuBar(frame) { break }
             }
             guard let selected else {
                 self.finishNativeMenu()
@@ -447,7 +462,7 @@ final class TuckModel {
     }
 
     private func applyMenuOrderIfNeeded() {
-        guard orderRequested, !isApplying, !isCapturingIcons, temporaryApp == nil,
+        guard orderRequested, !isRevealed, !isApplying, !isCapturingIcons, temporaryApp == nil,
               !clockBridge.isActive, !clockBridge.panelVisible,
               hasAccessibility, let screen = NSScreen.main else { return }
         cancelMenuOrder()
@@ -570,11 +585,15 @@ final class TuckModel {
 
     func refreshMenuGlyphs(force: Bool = false) {
         if force { glyphRefreshRequested = true }
-        guard hasAccessibility, hasScreenRecording, !isReadingMenu, !isCapturingIcons, !isReordering, !orderRequested, temporaryApp == nil, !clockBridge.isActive else { return }
+        guard hasAccessibility, hasScreenRecording, !isReadingMenu, !isCapturingIcons, !isReordering,
+              !orderRequested, (!isRevealed || glyphRefreshRequested), temporaryApp == nil, !clockBridge.isActive else { return }
         let visibleItems = layoutApps.filter { $0.visibility == .show && !entries(for: $0).isEmpty }
         let candidates = VisibilityPolicy.normalized(pocketApps + visibleItems, host: Self.host)
         let pending = candidates.filter { app in
-            glyphRefreshRequested || !glyphRecords.contains { $0.owner == app.id && glyphImages[$0.key] != nil }
+            if glyphRefreshRequested { return true }
+            if let retry = captureRetryAfter[app.id], retry > .now { return false }
+            let count = glyphRecords.filter { $0.owner == app.id && glyphImages[$0.key] != nil }.count
+            return count < max(1, entries(for: app).count)
         }
         guard !pending.isEmpty, let screen = NSScreen.main else { return }
         glyphRefreshRequested = false
@@ -610,11 +629,19 @@ final class TuckModel {
                     for _ in 0..<100 where self.isApplying { try await Task.sleep(for: .milliseconds(50)) }
                     try Task.checkCancellation()
                     guard self.glyphGeneration == revision, self.visibilityError == nil, !self.isApplying else { return }
-                    try await Task.sleep(for: .milliseconds(300))
-                    let icons = await self.readMenuIcons(for: app)
-                    try Task.checkCancellation()
-                    guard self.glyphGeneration == revision else { return }
-                    let owned = icons.filter { self.matches($0, app: app) }
+                    var owned: [MenuIcon] = []
+                    for _ in 0..<3 {
+                        try await Task.sleep(for: .milliseconds(300))
+                        let icons = await self.readMenuIcons(for: app)
+                        try Task.checkCancellation()
+                        guard self.glyphGeneration == revision else { return }
+                        owned = icons.filter { self.matches($0, app: app) }
+                        if !owned.isEmpty && owned.allSatisfy({ icon in
+                            guard let frame = icon.frame else { return false }
+                            return !frame.isEmpty && screenRect.contains(frame) && frame.maxY <= screenRect.minY + barHeight
+                        }) { break }
+                    }
+                    guard !owned.isEmpty else { throw MenuGlyphError.unavailable }
                     let images = try await self.glyphStore.capture(owner: app.id, items: owned,
                         screen: screenRect, barHeight: barHeight, scale: scale)
                     try Task.checkCancellation()
@@ -622,37 +649,74 @@ final class TuckModel {
                     self.menuIcons.removeAll { self.matches($0, app: app) }
                     self.menuIcons.append(contentsOf: owned)
                     self.installGlyphs(images)
+                    self.captureRetryAfter[app.id] = nil
                     self.onChange?()
                 } catch is CancellationError { return }
-                catch { self.iconCaptureError = "\(app.name): \(error.localizedDescription)" }
+                catch {
+                    guard !Task.isCancelled, self.glyphGeneration == revision else { return }
+                    self.captureRetryAfter[app.id] = .now.advanced(by: .seconds(60))
+                    self.iconCaptureError = "\(app.name): \(error.localizedDescription)"
+                }
             }
         }
     }
 
-    func refreshMenuApps() {
-        runningBundleIDs = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
+    private static func isOnMenuBar(_ frame: CGRect) -> Bool {
+        guard !frame.isEmpty, let primary = NSScreen.screens.first else { return false }
+        return NSScreen.screens.contains { screen in
+            CGRect(x: screen.frame.minX, y: primary.frame.maxY - screen.frame.maxY,
+                   width: screen.frame.width, height: max(NSStatusBar.system.thickness, screen.safeAreaInsets.top)).contains(frame)
+        }
+    }
+
+    private func cancelDiscoveryRead() {
+        refreshGeneration += 1
+        refreshTask?.cancel(); refreshTask = nil
+        isReadingMenu = false
+    }
+
+    func refreshMenuApps(restoreVisibility: Bool = false) {
+        let running = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
+        let changed = running.symmetricDifference(runningBundleIDs)
+        runningBundleIDs = running
         let wasTrusted = hasAccessibility
         hasAccessibility = AXIsProcessTrusted()
         hasScreenRecording = CGPreflightScreenCaptureAccess()
         clockBridge.synchronize(hasAccessibility: hasAccessibility)
+        var needsApply = restoreVisibility || wasTrusted != hasAccessibility
+        if !changed.isEmpty {
+            // Accessory apps can launch without a workspace notification.
+            // Reconcile the allow list even when the saved layout is unchanged.
+            needsApply = needsApply || managedCount > 0
+            if isRevealed && hiddenCount == 0 { hide() }
+            if let temporaryApp, let app = apps.first(where: { $0.id == temporaryApp }), !isRunning(app) {
+                cancelGlyphCapture()
+                cancelNativeMenu()
+            }
+            onChange?()
+        }
+        if restoreVisibility || !wasTrusted || apps.contains(where: {
+            $0.visibility == .show && changed.contains($0.ownerBundleID ?? $0.id)
+        }) {
+            orderRequested = !layout.alwaysShowOrder.isEmpty
+        }
         if isCapturingIcons && (!hasAccessibility || !hasScreenRecording) {
             cancelGlyphCapture()
-            applyNativeVisibility()
+            needsApply = true
         }
         guard hasAccessibility else {
-            refreshGeneration += 1
-            refreshTask?.cancel(); refreshTask = nil
-            if temporaryApp != nil { finishNativeMenu() }
-            isReadingMenu = false
+            cancelDiscoveryRead()
+            cancelMenuOrder()
+            cancelNativeMenu()
             menuReadFailed = false
             menuIcons = []
             if isRevealed { hide() }
-            if wasTrusted { applyNativeVisibility() }
+            if needsApply { applyNativeVisibility() }
             onChange?()
             return
         }
-        if !wasTrusted { applyNativeVisibility() }
-        guard !isApplying, !isReordering, !isCapturingIcons, temporaryApp == nil, !clockBridge.isActive else { return }
+        if needsApply { applyNativeVisibility() }
+        guard !isReadingMenu, !isApplying, !isReordering, !isCapturingIcons, temporaryApp == nil, !clockBridge.isActive else { return }
         refreshGeneration += 1
         let revision = refreshGeneration
         refreshTask?.cancel()
@@ -662,15 +726,16 @@ final class TuckModel {
             guard let self else { return }
             let icons = await self.readMenuIcons()
             guard !Task.isCancelled, self.refreshGeneration == revision else { return }
-            let freshIDs = Set(icons.map(\.id))
             let livePIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
             let savedHidden = self.apps.filter { $0.visibility != .show }
             self.menuIcons = icons + self.menuIcons.filter { icon in
-                livePIDs.contains(icon.pid) && !freshIDs.contains(icon.id) && savedHidden.contains { self.matches(icon, app: $0) }
+                livePIDs.contains(icon.pid) && savedHidden.contains { app in
+                    self.matches(icon, app: app) && !icons.contains { self.matches($0, app: app) }
+                }
             }
             let positioned = icons.filter { icon in
                 guard let frame = icon.frame else { return false }
-                return frame.width > 0 && frame.height > 0 && frame.minX >= 0
+                return Self.isOnMenuBar(frame)
             }.sorted { ($0.frame?.minX ?? 0) < ($1.frame?.minX ?? 0) }
             let visibleIDs = positioned.map { icon in
                 icon.identifier == "tuck-menu-bar" ? Self.host : icon.systemItem?.id ?? icon.ownerBundleID
@@ -683,8 +748,9 @@ final class TuckModel {
             }
             let appEntries = NSWorkspace.shared.runningApplications.compactMap { app -> TuckedApp? in
                 guard owners.contains(app.processIdentifier), let id = app.bundleIdentifier,
-                      let url = app.bundleURL, VisibilityPolicy.canHide(id, host: Self.host) else { return nil }
-                return TuckedApp(id: id, name: app.localizedName ?? id, path: url.path, visibility: .show)
+                      VisibilityPolicy.canHide(id, host: Self.host) else { return nil }
+                let path = app.bundleURL?.path ?? app.executableURL?.path ?? ""
+                return TuckedApp(id: id, name: app.localizedName ?? id, path: path, visibility: .show)
             }
             self.detectedApps = VisibilityPolicy.normalized(systemEntries + appEntries, host: Self.host)
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -744,14 +810,6 @@ final class TuckModel {
             return NSRect(x: screen.frame.minX, y: screen.frame.maxY - height,
                           width: screen.frame.width, height: height).contains(location)
         }
-    }
-
-    private func runningAppsChanged() {
-        runningBundleIDs = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
-        if let temporaryApp, let app = apps.first(where: { $0.id == temporaryApp }), !isRunning(app) { cancelNativeMenu() }
-        orderRequested = !layout.alwaysShowOrder.isEmpty
-        if managedCount > 0 || orderRequested { applyNativeVisibility() }
-        refreshMenuApps()
     }
 
     private func persist() {

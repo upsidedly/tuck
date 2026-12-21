@@ -35,6 +35,8 @@ Click Tuck’s caret or press **⌃⌥B** to open or close Pocket. The caret poi
 
 Pocket shows running apps. Quitting an app removes its icon from Pocket while preserving its row and order in Settings for its next launch.
 
+You can open Pocket while Tuck arranges icons or refreshes their images. Pocket keeps showing saved images or app artwork during a refresh. If Accessibility is unavailable, Tuck returns **Show in Bar** items to the native menu bar until access is restored. **Never Show** rules still apply.
+
 ## Settings
 
 Right-click the caret for Settings and Quit. Settings opens in a standard Mac window. Choose **Black** or **Liquid Glass** for Pocket. The close timer and **Open at login** start off. Quitting restores your native icons and keeps the saved layout.
@@ -60,7 +62,7 @@ open /Applications/Tuck.app
 
 Allow Accessibility in **System Settings → Privacy & Security**. Screen Recording is needed only for menu-bar images.
 
-The script builds and signs the app locally and backs up an earlier installation. Quit Tuck before updating it. After a rebuild, macOS may require you to remove and add Tuck’s permission entries again.
+The script builds and signs the app locally and backs up an earlier installation. Quit Tuck before updating it. If Tuck still asks for Accessibility after an update, remove its entry in **System Settings → Privacy & Security → Accessibility**, then add `/Applications/Tuck.app` again.
 
 ## Compatibility and privacy
 

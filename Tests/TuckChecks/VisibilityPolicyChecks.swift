@@ -39,6 +39,8 @@ func disabledSelectionAndNewlyLaunchedAppsRemainVisible() {
     let allowed = VisibilityPolicy.allowedBundles(running: ["dev.snap", "dev.new"], apps: apps, host: "dev.tuck")
     precondition(allowed.contains("dev.snap"))
     precondition(allowed.contains("dev.new"))
+    // An Always Show owner can launch after the last workspace snapshot.
+    precondition(VisibilityPolicy.allowedBundles(running: [], apps: apps, host: "dev.tuck").contains("dev.snap"))
 }
 
 func savedSelectionsRoundTripWithoutDuplicates() throws {
@@ -203,6 +205,8 @@ func iconRastersKeepGlyphsWithoutBackgroundTiles() {
         temporaryActivationOnlyRevealsTheSelectedPocketApp()
         stalePreferencesCannotHideTuckOrSystemApps()
         disabledSelectionAndNewlyLaunchedAppsRemainVisible()
+        inaccessiblePocketReleasesOnlyPocketRules()
+        siblingsRemainIndividuallyAddressable()
         try savedSelectionsRoundTripWithoutDuplicates()
         try earlierHidePreferencesMigrate()
         try pocketTracksRunningOwnersWithoutDiscardingSavedRules()
@@ -234,4 +238,27 @@ func iconRastersKeepGlyphsWithoutBackgroundTiles() {
         notificationCenterShortcutsRespectSystemOverrides()
         print("PASS: visibility, discovery, row order, fixed caret, system-item, Pocket, persistence, shortcut and icon-image checks")
     }
+}
+
+func inaccessiblePocketReleasesOnlyPocketRules() {
+    let apps = [TuckedApp(id: "dev.live", name: "Live", path: ""),
+                TuckedApp(id: "dev.secret", name: "Secret", path: "", visibility: .neverShow),
+                TuckedApp(id: SystemMenuItem.sound.id, name: "Sound", path: ""),
+                TuckedApp(id: SystemMenuItem.battery.id, name: "Battery", path: "", visibility: .neverShow)]
+    let fallback = VisibilityPolicy.nativeRules(apps, hasAccessibility: false)
+    precondition(VisibilityPolicy.suppressedItems(apps: fallback, host: "dev.tuck") == ["dev.secret", SystemMenuItem.battery.id])
+    precondition(VisibilityPolicy.nativeRules(apps, hasAccessibility: true) == apps)
+}
+
+func siblingsRemainIndividuallyAddressable() {
+    let keys = MenuItemIdentity.keys(owner: "dev.owner", identifiers: ["first", "first", "", "item-2", "first|1"])
+    precondition(Set(keys).count == 5)
+    precondition(keys[0] == "dev.owner|first" && keys[2] == "dev.owner|item-2")
+    let labels = ["Status", "Status", "One", "Two", "Three"]
+    for index in keys.indices {
+        precondition(MenuItemIdentity.selection(keys: keys, labels: labels, key: keys[index], label: labels[index]) == index)
+    }
+    precondition(MenuItemIdentity.selection(keys: keys, labels: labels, key: keys[1], label: "Old status") == 1)
+    precondition(MenuItemIdentity.selection(keys: keys, labels: labels, key: "missing", label: "Missing") == nil)
+    precondition(MenuItemIdentity.selection(keys: [], labels: [], key: nil, label: nil) == nil)
 }

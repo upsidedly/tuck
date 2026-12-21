@@ -23,10 +23,10 @@ struct MenuGlyphData: Sendable {
 
 struct PocketItem: Identifiable {
     let app: TuckedApp
-    let glyph: MenuGlyphRecord?
+    let key: String?
+    let label: String?
     let image: NSImage?
-    var id: String { glyph?.key ?? app.id }
-    var label: String { glyph?.label ?? app.name }
+    var id: String { key ?? app.id }
     @MainActor var width: CGFloat { image.map { max(28, min($0.size.width + 12, 180)) } ?? 32 }
 }
 
@@ -86,13 +86,11 @@ actor MenuGlyphStore {
         let strip = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         try Task.checkCancellation()
         var result: [MenuGlyphData] = []
-        for (ordinal, item) in items.enumerated() {
+        let keys = MenuItemIdentity.keys(owner: owner, identifiers: items.map(\.identifier))
+        for (key, item) in zip(keys, items) {
             guard let frame = item.frame,
                   let rect = IconCropGeometry.pixels(item: frame, capture: captureRect, scale: scale),
                   let crop = strip.cropping(to: rect), let normalized = MenuIconRaster.normalize(crop) else { continue }
-            let fields = item.id.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-            let identifier = fields.count > 1 && !fields[1].isEmpty ? String(fields[1]) : "item-\(ordinal)"
-            let key = owner + "|" + identifier
             let filename = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".png"
             guard let data = Self.png(normalized.image) else { continue }
             let record = MenuGlyphRecord(key: key, owner: owner, label: item.label,
@@ -100,7 +98,8 @@ actor MenuGlyphStore {
                 isTemplate: normalized.isTemplate, filename: filename)
             result.append(MenuGlyphData(record: record, png: data))
         }
-        guard !result.isEmpty else { throw MenuGlyphError.unavailable }
+        // A single failed crop must not evict the owner's other saved icons.
+        guard !result.isEmpty, result.count == items.count else { throw MenuGlyphError.unavailable }
         save(result, owner: owner)
         return result
     }
@@ -116,8 +115,10 @@ actor MenuGlyphStore {
         if let index { return index }
         let records = (try? Data(contentsOf: directory.appendingPathComponent("index.json")))
             .flatMap { try? JSONDecoder().decode([MenuGlyphRecord].self, from: $0) } ?? []
-        index = records
-        return records
+        var seen = Set<String>()
+        let unique = records.filter { seen.insert($0.key).inserted }
+        index = unique
+        return unique
     }
 
     private func save(_ values: [MenuGlyphData], owner: String) {

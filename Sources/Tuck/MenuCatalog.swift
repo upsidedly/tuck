@@ -37,8 +37,15 @@ actor MenuCatalog {
                 let identifier = Self.string(element, kAXIdentifierAttribute)
                 let label = [Self.string(element, kAXDescriptionAttribute), Self.string(element, kAXTitleAttribute),
                              Self.string(element, kAXHelpAttribute), identifier].first { !$0.isEmpty } ?? "Menu icon"
-                let id = "\(pid)|\(identifier)|\(label)"
-                guard current[id] == nil else { return }
+                // CFEqual above removes repeat visits. Distinct siblings can
+                // have identical (or empty) identifiers and changing labels.
+                let base = "\(pid)|\(identifier)"
+                var id = base
+                var ordinal = 1
+                while current[id] != nil {
+                    id = "\(base)|\(ordinal)"
+                    ordinal += 1
+                }
                 current[id] = element
                 found.append(MenuIcon(id: id, pid: pid, ownerBundleID: owners[pid] ?? "", identifier: identifier,
                                       label: label, frame: Self.frame(element)))
@@ -60,7 +67,7 @@ actor MenuCatalog {
             AXUIElementSetMessagingTimeout(app, 0.15)
             if let extras = Self.element(app, kAXExtrasMenuBarAttribute) { visit(extras, depth: 1) }
         }
-        elements = current
+        if !Task.isCancelled { elements = current }
         return found
     }
 
